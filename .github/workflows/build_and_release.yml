@@ -1,43 +1,31 @@
-name: build and release
+name: Windows build
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-
+  windows-x64:
+    runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v2
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v2
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: '14'
-
-      - name: Install dependencies
-        run: npm install
-
-      - name: Build
-        run: npm run package -- --arch="x64"
-
-      - name: Create a Release
-        id: create_release
-        uses: softprops/action-gh-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run test:electron
+      - run: npm run package -- --platform=win32 --arch=x64
+      - shell: pwsh
+        run: |
+          if (!(Test-Path "out/MoveOutYourCar-win32-x64/MoveOutYourCar.exe")) { throw "Windows executable missing" }
+          Compress-Archive -Path "out/MoveOutYourCar-win32-x64" -DestinationPath "out/MoveOutYourCar-Windows-x64.zip"
+      - uses: actions/upload-artifact@v4
         with:
-          files: ./dist/*.zip
-          tag_name: ${{ github.sha }}
-          release_name: ${{ github.sha }}
-          body: |
-            Changes in this Release
-            - Added new feature
-            - Fixed a bug
-            - Improved performance
-
-      - name: Get the URL of the Release Asset
-        id: get_release_asset
-        run: echo "${{ steps.create_release.outputs.upload_url }}"
+          name: MoveOutYourCar-Windows-x64
+          path: out/MoveOutYourCar-Windows-x64.zip

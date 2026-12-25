@@ -1,0 +1,80 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs/promises');
+const {join}=require('node:path');
+const {tmpdir}=require('node:os');
+const {createProjection,bannerBounds}=require('../projection');
+const {startLan,isLan}=require('../lan');
+const displays=()=>[{id:123,label:'主屏'},{id:456,label:'副屏'}];
+const sample={displayId:456,carList:[{license:'demo 01',brand:'测试'}]};
+test('desktop and remote share one queue; appearance settings and cancel are independent',()=>{
+  let t=1000;
+  const p=createProjection(displays,()=>t);
+  assert.equal(p.state().active,false);
+  assert.throws(()=>p.action('/api/show',{}),/添加/);
+  const a=p.action('/api/show',sample);
+  assert.equal(a.options.carList[0].license,'DEMO 01');
+  assert.equal(a.options.displayId,456);
+  assert.equal(a.startedAt,1000);
+  t=1500;
+  const b=p.action('/api/settings',{fontSize:66,color:'#ffffff'});
+  assert.equal(b.startedAt,1000);
+  assert.equal(b.options.fontSize,66);
+  assert.equal(b.options.carList[0].license,'DEMO 01');
+  const c=p.action('/api/settings',{interval:1500});
+  assert.equal(c.startedAt,1500);
+  assert.throws(()=>p.action('/api/settings',{carList:[]}),/队列/);
+  const stopped=p.action('/api/stop',{});
+  assert.equal(stopped.active,false);
+  assert.equal(stopped.startedAt,null);
+  assert.equal(stopped.options.carList.length,1);
+});
+test('input validation, no mutation on error; supports international plates',()=>{
+  const p=createProjection(displays);
+  assert.equal(p.action('/api/show',{carList:[{license:'浙 A12345',model:'<b>文字</b>'}]}).options.carList[0].model,'<b>文字</b>');
+  for(const bad of [{displayId:42},{fontSize:161},{interval:500},{position:'top/right'},{backgroundColor:'red'},{fontFamily:'url()'},{carList:[{license:'<bad>'}]},{carList:[{license:'AB 99'},{license:'AB-99'}]},{carList:Array(31).fill({license:'A1'})}])
+    assert.throws(()=>p.action('/api/show',bad),e=>e.status===400);
+  assert.equal(p.state().options.carList[0].license,'浙 A12345');
+});
+test('banner placement works on negative coordinates, inset work area and oversized text',()=>{
+  const area={x:-1440,y:24,width:1440,height:876};
+  assert.deepEqual(bannerBounds(area,{width:500,height:90},'bottom|right'),{x:-512,y:798,width:500,height:90});
+  assert.deepEqual(bannerBounds(area,{width:4000,height:9000},'center|center'),{x:-1428,y:36,width:1416,height:852});
+});
+test('LAN: authenticated state and commands, origin/host checks, no credentials after relaunch',async()=>{
+  for(const ip of ['10.0.0.4','192.168.3.8','172.31.0.4']) assert.equal(isLan(ip),true);
+  for(const ip of ['100.92.165.63','8.8.8.8','172.32.0.5','127.0.0.1','10.999.10.1']) assert.equal(isLan(ip),false);
+  const assetRoot=await fs.mkdtemp(join(tmpdir(),'moveout-test-'));
+  let l;
+  try {
+    for(const f of ['index.html','app.js','style.css'])await fs.writeFile(join(assetRoot,f),'fixture');
+    const p=createProjection(displays);
+    const launch=()=>startLan({host:'127.0.0.1',port:0,allowTestLoopback:true,assetRoot,action:p.action});
+    l=await launch();
+    const o=new URL(l.url).origin, t=l.token;
+    const h={Authorization:'Bearer '+t}, json={...h,'Content-Type':'application/json',Origin:o};
+    const req=(url,init)=>fetch(new URL(url,l.url),init);
+    const html=await req('/');
+    assert.match(html.headers.get('Content-Security-Policy'),/frame-ancestors 'none'/);
+    assert.equal(html.headers.get('Cache-Control'),'no-store');
+    assert.equal(await html.text(),'fixture');
+    assert.equal((await req('/api/state')).status,401);
+    assert.equal((await req('/api/state',{headers:h})).status,200);
+    assert.equal((await req('/api/show',{method:'POST',headers:{...json,Origin:'http://example.test'},body:'{}'})).status,403);
+    assert.equal((await req('/api/show',{method:'POST',headers:h,body:'{}'})).status,403);
+    assert.equal((await req('/api/show',{method:'POST',headers:{...json,Authorization:'Bearer '+'0'.repeat(32)},body:'{}'})).status,401);
+    assert.equal((await req('/api/show',{method:'POST',headers:json,body:'invalid'})).status,400);
+    assert.equal((await req('/api/show',{method:'POST',headers:json,body:JSON.stringify({large:'X'.repeat(33000)})})).status,413);
+    assert.equal((await req('/api/show',{method:'POST',headers:json,body:JSON.stringify(sample)})).status,200);
+    assert.equal(p.state().active,true);
+    assert.equal((await req('/api/settings',{method:'POST',headers:json,body:'{"fontSize":56}'})).status,200);
+    assert.equal(p.state().options.fontSize,56);
+    assert.equal((await req('/api/stop',{method:'POST',headers:json,body:'{}'})).status,200);
+    assert.equal(p.state().active,false);
+    await l.close();
+    l=await launch();
+    assert.notEqual(l.token,t);
+    assert.equal((await req('/api/state',{headers:h})).status,401);
+  } finally {if(l)await l.close();await fs.rm(assetRoot,{force:true,recursive:true});}
+});
